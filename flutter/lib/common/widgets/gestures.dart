@@ -21,6 +21,64 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
     _init();
   }
 
+  // Android cancels the Flutter stream when the second finger starts scrolling.
+  // Hold early movement until that decision, without delaying taps or mouse input.
+  bool guardTwoFingerScroll = false;
+  int? _waitingPointer;
+  Timer? _chordTimer;
+  final _pendingMoves = <PointerMoveEvent>[];
+
+  void _finishChord({required bool replay}) {
+    _chordTimer?.cancel();
+    _chordTimer = null;
+    _waitingPointer = null;
+    if (replay) {
+      // Keep direction changes, even if a short drag ends where it started.
+      for (final move in _pendingMoves) {
+        super.handleEvent(move);
+      }
+    }
+    _pendingMoves.clear();
+  }
+
+  @override
+  void handleEvent(PointerEvent event) {
+    if (event is PointerDownEvent && guardTwoFingerScroll &&
+        event.kind == PointerDeviceKind.touch) {
+      if (_waitingPointer == null) {
+        _waitingPointer = event.pointer;
+        _chordTimer = Timer(const Duration(milliseconds: 100),
+            () => _finishChord(replay: true));
+      } else {
+        _finishChord(replay: false);
+      }
+    } else if (event.pointer == _waitingPointer) {
+      if (event is PointerMoveEvent) {
+        _pendingMoves.add(event);
+        // A sustained drag can start early. A burst followed by a pause
+        // still gets the full 100 ms for the second finger to land.
+        final first = _pendingMoves.first;
+        if (_pendingMoves.length >= 3 &&
+            event.timeStamp - first.timeStamp >= const Duration(milliseconds: 40) &&
+            (event.position - first.position).distance >= kTouchSlop) {
+          _finishChord(replay: true);
+        }
+        return;
+      }
+      if (event is PointerUpEvent || event is PointerCancelEvent) {
+        _finishChord(replay: event is PointerUpEvent);
+      }
+    }
+    super.handleEvent(event);
+  }
+
+  @override
+  void dispose() {
+    _finishChord(replay: false);
+    _debounceTimer?.cancel();
+    super.dispose();
+  }
+
   // oneFingerPan
   GestureDragStartCallback? onOneFingerPanStart;
   GestureDragUpdateCallback? onOneFingerPanUpdate;
@@ -114,14 +172,17 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
         default:
           break;
       }
+      if (d.pointerCount == 0) {
+        // Debounce transitions only while fingers remain on the screen.
+        _currentState = GestureState.none;
+        return;
+      }
       _debounceTimer = Timer(Duration(milliseconds: 200), () {
         _currentState = GestureState.none;
       });
     };
   }
 
-  // FIXME: This debounce logic is not working properly.
-  // If we move our finger very fast, we won't be able to detect the "oneFingerPan" event sometimes.
   void onOneFingerStartDebounce(ScaleUpdateDetails d) {
     start(ScaleUpdateDetails d) {
       _currentState = GestureState.oneFingerPan;
@@ -173,6 +234,7 @@ class CustomTouchGestureRecognizer extends ScaleGestureRecognizer {
 
   @override
   void rejectGesture(int pointer) {
+    if (pointer == _waitingPointer) _finishChord(replay: false);
     super.rejectGesture(pointer);
     switch (_currentState) {
       case GestureState.oneFingerPan:
@@ -240,6 +302,7 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   @override
   void addAllowedPointer(PointerDownEvent event) {
+    if (_secondTap != null) return;
     if (_firstTap != null) {
       if (!_firstTap!.isWithinGlobalTolerance(event, kDoubleTapSlop)) {
         // Ignore out-of-bounds second taps.
@@ -280,16 +343,10 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     if (event is PointerUpEvent) {
       if (_firstTap == null && _secondTap == null) {
         _registerFirstTap(tracker);
-      } else if (_secondTap != null) {
-        if (event.pointer == _secondTap!.pointer) {
-          if (onHoldDragEnd != null) {
-            onHoldDragEnd!(DragEndDetails());
-            _secondTap = null;
-            _isStart = false;
-          }
-        }
+      } else if (tracker == _secondTap) {
+        _reset(completed: true);
       } else {
-        _reject(tracker);
+        _reset();
       }
     } else if (event is PointerDownEvent) {
       if (_firstTap != null && _secondTap == null) {
@@ -297,16 +354,14 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
       }
     } else if (event is PointerMoveEvent) {
       if (!tracker.isWithinGlobalTolerance(event, kDoubleTapTouchSlop)) {
-        if (_firstTap != null && _firstTap!.pointer == event.pointer) {
-          // first tap move
-          _reject(tracker);
-        } else if (_secondTap != null && _secondTap!.pointer == event.pointer) {
-          // debugPrint("_secondTap move");
-          // second tap move
+        if (tracker != _secondTap) {
+          // A first finger that already moved is not a tap.
+          _reset();
+        } else {
           if (!_isStart) {
             _resolve();
           }
-          if (onHoldDragUpdate != null) {
+          if (_isStart && onHoldDragUpdate != null) {
             onHoldDragUpdate!(DragUpdateDetails(
                 globalPosition: event.position,
                 localPosition: event.localPosition,
@@ -315,7 +370,7 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
         }
       }
     } else if (event is PointerCancelEvent) {
-      _reject(tracker);
+      _reset();
     }
   }
 
@@ -324,21 +379,17 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
 
   @override
   void rejectGesture(int pointer) {
-    _TapTracker? tracker = _trackers[pointer];
-    // If tracker isn't in the list, check if this is the first tap tracker
-    if (tracker == null && _firstTap != null && _firstTap!.pointer == pointer) {
-      tracker = _firstTap;
-    }
-    // If tracker is still null, we rejected ourselves already
-    if (tracker != null) {
-      _reject(tracker);
+    if (_trackers.containsKey(pointer) || _firstTap?.pointer == pointer) {
+      _reset();
     }
   }
 
   void _resolve() {
     _stopSecondTapDownTimer();
+    if (_secondTap == null || _isStart) return;
     _firstTap?.entry.resolve(GestureDisposition.accepted);
     _secondTap?.entry.resolve(GestureDisposition.accepted);
+    if (_secondTap == null) return;
     _isStart = true;
     // TODO start details
     if (onHoldDragStart != null) {
@@ -348,51 +399,38 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
     }
   }
 
-  void _reject(_TapTracker tracker) {
-    try {
-      _checkCancel();
-      _isStart = false;
-      _trackers.remove(tracker.pointer);
-      tracker.entry.resolve(GestureDisposition.rejected);
-      _freezeTracker(tracker);
-      _reset();
-    } catch (e) {
-      debugPrint("Failed to _reject:$e");
-    }
-  }
-
   @override
   void dispose() {
     _reset();
     super.dispose();
   }
 
-  void _reset() {
+  void _reset({bool completed = false}) {
+    final started = _isStart;
     _isStart = false;
-    // debugPrint("reset");
     _stopFirstTapUpTimer();
     _stopSecondTapDownTimer();
-    if (_firstTap != null) {
-      if (_trackers.isNotEmpty) {
-        _checkCancel();
-      }
-      // Note, order is important below in order for the resolve -> reject logic
-      // to work properly.
-      final _TapTracker tracker = _firstTap!;
-      _firstTap = null;
-      _reject(tracker);
-      GestureBinding.instance.gestureArena.release(tracker.pointer);
-
-      if (_secondTap != null) {
-        final _TapTracker tracker = _secondTap!;
-        _secondTap = null;
-        _reject(tracker);
+    // Resolving an entry can call rejectGesture synchronously. Detach the
+    // whole sequence first so a cancelled drag can only release once.
+    final first = _firstTap;
+    final second = _secondTap;
+    final trackers = [if (first != null) first, ..._trackers.values];
+    _firstTap = null;
+    _secondTap = null;
+    _trackers.clear();
+    for (final tracker in trackers) {
+      _freezeTracker(tracker);
+      tracker.entry.resolve(GestureDisposition.rejected);
+      if (tracker == first || tracker == second) {
         GestureBinding.instance.gestureArena.release(tracker.pointer);
       }
     }
-    _firstTap = null;
-    _secondTap = null;
-    _clearTrackers();
+    if (!started) return;
+    if (completed) {
+      onHoldDragEnd?.call(DragEndDetails());
+    } else {
+      _checkCancel();
+    }
   }
 
   void _registerFirstTap(_TapTracker tracker) {
@@ -406,23 +444,9 @@ class HoldTapMoveGestureRecognizer extends GestureRecognizer {
   }
 
   void _registerSecondTap(_TapTracker tracker) {
-    if (_firstTap != null) {
-      _stopFirstTapUpTimer();
-      _freezeTracker(_firstTap!);
-      _firstTap = null;
-    }
-
     _startSecondTapDownTimer();
     GestureBinding.instance.gestureArena.hold(tracker.pointer);
-
     _secondTap = tracker;
-
-    // TODO
-  }
-
-  void _clearTrackers() {
-    _trackers.values.toList().forEach(_reject);
-    assert(_trackers.isEmpty);
   }
 
   void _freezeTracker(_TapTracker tracker) {

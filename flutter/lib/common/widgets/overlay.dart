@@ -1,6 +1,7 @@
 import 'package:auto_size_text/auto_size_text.dart';
 import 'package:debounce_throttle/debounce_throttle.dart';
 import 'package:flutter/material.dart';
+import '../../mobile/widgets/adaptive_route.dart';
 import 'package:flutter_hbb/common.dart';
 import 'package:flutter_hbb/models/platform_model.dart';
 import 'package:get/get.dart';
@@ -10,6 +11,7 @@ import '../../consts.dart';
 import '../../desktop/widgets/tabbar_widget.dart';
 import '../../models/chat_model.dart';
 import '../../models/model.dart';
+import '../../mobile/widgets/route_status.dart';
 import 'chat_page.dart';
 
 class DraggableChatWindow extends StatelessWidget {
@@ -560,7 +562,8 @@ class IOSDraggableState extends State<IOSDraggable> {
 
 class QualityMonitor extends StatelessWidget {
   final QualityMonitorModel qualityMonitorModel;
-  QualityMonitor(this.qualityMonitorModel);
+  final String? routeHost;
+  QualityMonitor(this.qualityMonitorModel, {this.routeHost});
 
   Widget _row(String info, String? value, {Color? rightColor}) {
     return Row(
@@ -595,11 +598,17 @@ class QualityMonitor extends StatelessWidget {
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
                       _row("Speed", qualityMonitorModel.data.speed ?? '-'),
-                      _row("FPS", qualityMonitorModel.data.fps ?? '-'),
-                      // let delay be 0 if fps is 0
+                      _row(isAndroid ? "实收 FPS" : "FPS", qualityMonitorModel.data.fps ?? '-'),
+                      if (isAndroid && routeHost != null && gFFI.ffiModel.smoothWan(gFFI.id))
+                        _row('目标 FPS', '60'),
+                      if (AdaptiveRoute.owns(gFFI.id))
+                        ValueListenableBuilder<String>(valueListenable: AdaptiveRoute.status, builder: (_,value,__)=>_row('连接',value))
+                      else if (routeHost != null)
+                        RouteStatus(routeHost!, (name, value) => _row(name, value),
+                            key: ValueKey(routeHost)),
                       _row(
                           "Delay",
-                          "${qualityMonitorModel.data.delay == null ? '-' : (qualityMonitorModel.data.fps ?? "").replaceAll(' ', '').replaceAll('0', '').isEmpty ? 0 : qualityMonitorModel.data.delay}ms",
+                          qualityMonitorModel.data.delay == null ? '—' : '${qualityMonitorModel.data.delay} ms',
                           rightColor: Colors.green),
                       _row("Target Bitrate",
                           "${qualityMonitorModel.data.targetBitrate ?? '-'}kb"),

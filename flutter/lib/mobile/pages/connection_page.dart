@@ -4,10 +4,8 @@ import 'package:auto_size_text_field/auto_size_text_field.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common/formatter/id_formatter.dart';
 import 'package:flutter_hbb/common/widgets/connection_page_title.dart';
-import 'package:flutter_hbb/models/state_model.dart';
 import 'package:get/get.dart';
 import 'package:provider/provider.dart';
-import 'package:url_launcher/url_launcher.dart';
 import 'package:flutter_hbb/models/peer_model.dart';
 
 import '../../common.dart';
@@ -17,6 +15,8 @@ import '../../consts.dart';
 import '../../models/model.dart';
 import '../../models/platform_model.dart';
 import 'home_page.dart';
+import '../widgets/primary_display_lease.dart';
+import '../widgets/adaptive_route.dart';
 
 /// Connection page for connecting to a remote peer.
 class ConnectionPage extends StatefulWidget implements PageShape {
@@ -67,7 +67,7 @@ class _ConnectionPageState extends State<ConnectionPage> {
     if (_idController.text.isEmpty) {
       WidgetsBinding.instance.addPostFrameCallback((_) async {
         final lastRemoteId = await bind.mainGetLastRemoteId();
-        if (lastRemoteId != _idController.id) {
+        if (mounted && _idController.text.isEmpty && lastRemoteId != _idController.id) {
           setState(() {
             _idController.id = lastRemoteId;
           });
@@ -84,9 +84,24 @@ class _ConnectionPageState extends State<ConnectionPage> {
       slivers: [
         SliverList(
             delegate: SliverChildListDelegate([
-          if (!bind.isCustomClient() && !isIOS)
-            Obx(() => _buildUpdateUI(stateGlobal.updateUrl.value)),
           _buildRemoteIDTextField(),
+          if (isAndroid) ListTile(
+            leading: const Icon(Icons.desktop_windows_outlined),
+            title: const Text('连接我的电脑'),
+            subtitle: Text(_connecting ? '正在检测线路…' :
+                _usingFallback && _mode == 'auto' ? '上次使用 Tailscale' : AdaptiveRoute.labels[_mode]!),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              PopupMenuButton<String>(enabled: !_connecting, tooltip:'选择线路', child: const Padding(padding: EdgeInsets.all(8), child: Row(mainAxisSize: MainAxisSize.min, children: [Text('线路'), Icon(Icons.arrow_drop_down)])),
+                initialValue:_mode, onSelected:(v) async {
+                  await bind.mainSetLocalOption(key:'remote-route-mode',value:v);
+                  if (mounted) setState(() => _usingFallback = false);
+                }, itemBuilder: (_)=> AdaptiveRoute.labels.entries.map((e)=>CheckedPopupMenuItem<String>(
+                  value:e.key,checked:e.key==_mode,child:Text(e.value))).toList()),
+              IconButton(tooltip: '键鼠设置', icon: const Icon(Icons.tune),
+                onPressed: () => gFFI.invokeMethod('open_input_settings')),
+            ]),
+            onTap: _connecting ? null : _connectHome,
+          ),
         ])),
         SliverFillRemaining(
           hasScrollBody: true,
@@ -94,6 +109,42 @@ class _ConnectionPageState extends State<ConnectionPage> {
         )
       ],
     ).marginOnly(top: 2, left: 10, right: 10);
+  }
+
+  bool _connecting = false;
+  bool _usingFallback = false;
+  String get _mode {
+    final value=bind.mainGetLocalOption(key:'remote-route-mode');
+    return AdaptiveRoute.labels.containsKey(value) ? value : 'auto';
+  }
+
+  Future<void> _connectHome() async {
+    if (_connecting) return;
+    if (PrimaryDisplayLease.configuredHost.isEmpty) {
+      showToast('请先配置 DISPLAY_HOST，或手动输入远程地址');
+      return;
+    }
+    setState(() {
+      _connecting = true;
+      _usingFallback = false;
+    });
+    final mode=_mode;
+    String target;
+    try {
+      target=await AdaptiveRoute.start(PrimaryDisplayLease.configuredHost,mode);
+    } catch (_) {
+      if (!mounted) return;
+      if (mode!='auto') {
+        setState(()=>_connecting=false);
+        showToast('${AdaptiveRoute.labels[mode]}不可用，可选择其他线路');
+        return;
+      }
+      _usingFallback = true;
+      target=PrimaryDisplayLease.configuredEndpoint;
+    }
+    if (!mounted) {await AdaptiveRoute.stop(); return;}
+    setState(()=>_connecting=false);
+    connect(context,target);
   }
 
   /// Callback for the connect button.
@@ -115,34 +166,6 @@ class _ConnectionPageState extends State<ConnectionPage> {
       _idEditingController.selection =
           TextSelection(baseOffset: 0, extentOffset: textLength);
     }
-  }
-
-  /// UI for software update.
-  /// If _updateUrl] is not empty, shows a button to update the software.
-  Widget _buildUpdateUI(String updateUrl) {
-    return updateUrl.isEmpty
-        ? const SizedBox(height: 0)
-        : InkWell(
-            onTap: () async {
-              final url = 'https://rustdesk.com/download';
-              // https://pub.dev/packages/url_launcher#configuration
-              // https://developer.android.com/training/package-visibility/use-cases#open-urls-custom-tabs
-              //
-              // `await launchUrl(Uri.parse(url))` can also run if skip
-              // 1. The following check
-              // 2. `<action android:name="android.support.customtabs.action.CustomTabsService" />` in AndroidManifest.xml
-              //
-              // But it is better to add the check.
-              await launchUrl(Uri.parse(url));
-            },
-            child: Container(
-                alignment: AlignmentDirectional.center,
-                width: double.infinity,
-                color: Colors.pinkAccent,
-                padding: const EdgeInsets.symmetric(vertical: 12),
-                child: Text(translate('Download new version'),
-                    style: const TextStyle(
-                        color: Colors.white, fontWeight: FontWeight.bold))));
   }
 
   /// UI for the remote ID TextField.

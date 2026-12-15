@@ -475,8 +475,8 @@ List<TTextMenu> toolbarControls(BuildContext context, String id, FFI ffi) {
               showRequestElevationDialog(sessionId, ffi.dialogManager)),
     );
   }
-  // osPassword
-  if (isDefaultConn && perms['keyboard'] != false) {
+  // Android-to-Windows sessions expose these options in the Security panel.
+  if (isDefaultConn && perms['keyboard'] != false && !(isAndroid && pi.platform == kPeerPlatformWindows)) {
     v.add(
       TTextMenu(
         child: Row(children: [
@@ -835,11 +835,18 @@ Future<List<TRadioMenu<String>>> toolbarViewStyle(
 
 Future<List<TRadioMenu<String>>> toolbarImageQuality(
     BuildContext context, String id, FFI ffi) async {
-  final groupValue =
+  final savedQuality =
       await bind.sessionGetImageQuality(sessionId: ffi.sessionId) ?? '';
+  final smoothAvailable = isAndroid && ffi.connType == ConnType.defaultConn;
+  final groupValue = smoothAvailable && savedQuality == kRemoteImageQualityCustom && ffi.ffiModel.smoothWan(id)
+      ? 'wan-smooth' : savedQuality;
   onChanged(String? value) async {
     if (value == null) return;
-    await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
+    if (isAndroid && ffi.connType == ConnType.defaultConn) {
+      await ffi.ffiModel.setManualImageQuality(id, value);
+    } else {
+      await bind.sessionSetImageQuality(sessionId: ffi.sessionId, value: value);
+    }
   }
 
   return _registerRadioMenuShortcuts(ffi, [
@@ -849,6 +856,10 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
         groupValue: groupValue,
         onChanged: onChanged,
         actionId: kShortcutActionImageQualityBest),
+    if (smoothAvailable)
+      TRadioMenu<String>(child: const Text('异地流畅 · 自适应 30–60 FPS'),
+          value: 'wan-smooth', groupValue: groupValue,
+          onChanged: (_) => ffi.ffiModel.chooseSmoothWan(id)),
     TRadioMenu<String>(
         child: Text(translate('Balanced')),
         value: kRemoteImageQualityBalanced,
@@ -865,8 +876,8 @@ Future<List<TRadioMenu<String>>> toolbarImageQuality(
       child: Text(translate('Custom')),
       value: kRemoteImageQualityCustom,
       groupValue: groupValue,
-      onChanged: (value) {
-        onChanged(value);
+      onChanged: (value) async {
+        await onChanged(value);
         customImageQualityDialog(ffi.sessionId, id, ffi);
       },
     ),

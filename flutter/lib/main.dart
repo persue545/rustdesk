@@ -175,8 +175,16 @@ void runMainApp(bool startService) async {
 
 void runMobileApp() async {
   await initEnv(kAppTypeMain);
-  checkUpdate();
-  if (isAndroid) androidChannelInit();
+  if (isAndroid) {
+    androidChannelInit();
+    // This signed fork is distributed as a local APK. Migrate previous installs.
+    if (mainGetLocalBoolOptionSync(kOptionEnableCheckUpdate)) {
+      unawaited(mainSetLocalBoolOption(kOptionEnableCheckUpdate, false)
+          .catchError((Object _) => debugPrint('Could not persist update preference')));
+    }
+  } else {
+    checkUpdate();
+  }
   if (isAndroid) platformFFI.syncAndroidServiceAppDirConfigPath();
   draggablePositions.load();
   await Future.wait([gFFI.abModel.loadCache(), gFFI.groupModel.loadCache()]);

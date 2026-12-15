@@ -32,6 +32,7 @@ import '../consts.dart';
 import 'common/widgets/overlay.dart';
 import 'mobile/pages/file_manager_page.dart';
 import 'mobile/pages/remote_page.dart';
+import 'mobile/widgets/primary_display_lease.dart';
 import 'mobile/pages/view_camera_page.dart';
 import 'mobile/pages/terminal_page.dart';
 import 'desktop/pages/remote_page.dart' as desktop_remote;
@@ -785,6 +786,7 @@ class OverlayKeyState {
 
 class OverlayDialogManager {
   final Map<String, Dialog> _dialogs = {};
+  bool get hasOpenDialog => _dialogs.isNotEmpty;
   var _overlayKeyState = OverlayKeyState();
   int _tagCount = 0;
 
@@ -1063,6 +1065,7 @@ class CustomAlertDialog extends StatelessWidget {
       {Key? key,
       this.title,
       this.titlePadding,
+      this.enableSoftKeyboard = true,
       required this.content,
       this.actions,
       this.contentPadding,
@@ -1071,6 +1074,7 @@ class CustomAlertDialog extends StatelessWidget {
       this.onCancel})
       : super(key: key);
 
+  final bool enableSoftKeyboard;
   final Widget? title;
   final EdgeInsetsGeometry? titlePadding;
   final Widget content;
@@ -1088,7 +1092,7 @@ class CustomAlertDialog extends StatelessWidget {
       if (!scopeNode.hasFocus) scopeNode.requestFocus();
     });
     bool tabTapped = false;
-    if (isAndroid) gFFI.invokeMethod("enable_soft_keyboard", true);
+    if (isAndroid && enableSoftKeyboard) gFFI.invokeMethod("enable_soft_keyboard", true);
 
     return FocusScope(
       node: scopeNode,
@@ -1226,6 +1230,8 @@ void msgBox(SessionID sessionId, String type, String title, String text,
   }
 
   List<Widget> buttons = [];
+  final mobileRetry = isAndroid && reconnect != null &&
+      title == 'Connection Error' && reconnectTimeout != null;
   bool hasOk = false;
   submit() {
     dialogManager.dismissAll();
@@ -1260,7 +1266,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
         submitOnTimeout: true,
       );
     } else {
-      btn = dialogButton('OK', onPressed: submit);
+      btn = dialogButton(mobileRetry ? '结束会话' : 'OK', onPressed: submit);
     }
     buttons.insert(0, btn);
   }
@@ -1284,7 +1290,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
     // `enabled` is used to disable the dialog button once the button is clicked.
     final enabled = true.obs;
     final button = Obx(() => _CountDownButton(
-          text: 'Reconnect',
+          text: isAndroid ? '自动重连 · 立即重试' : 'Reconnect',
           second: reconnectTimeout,
           onPressed: enabled.isTrue
               ? () {
@@ -1304,7 +1310,7 @@ void msgBox(SessionID sessionId, String type, String title, String text,
       title: null,
       content: SelectionArea(child: msgboxContent(type, title, text)),
       actions: buttons,
-      onSubmit: hasOk ? submit : null,
+      onSubmit: mobileRetry ? () => reconnect!(dialogManager, sessionId, false) : hasOk ? submit : null,
       onCancel: hasCancel == true ? cancel : null,
     ),
     tag: '$sessionId-$type-$title-$text-$link',
@@ -2744,6 +2750,10 @@ connect(BuildContext context, String id,
           ),
         );
       } else {
+        if (isAndroid && !forceRelay && password == null && connToken == null) {
+          id = await PrimaryDisplayLease.preferredRoute(id);
+          if (!context.mounted) return;
+        }
         Navigator.push(
           context,
           MaterialPageRoute(

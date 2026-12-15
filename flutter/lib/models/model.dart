@@ -1,4 +1,7 @@
 import 'dart:async';
+import 'wan_stream.dart';
+import '../mobile/widgets/adaptive_route.dart';
+import '../mobile/widgets/primary_display_lease.dart';
 import 'dart:convert';
 import 'dart:math';
 import 'dart:typed_data';
@@ -121,6 +124,76 @@ class FfiModel with ChangeNotifier {
   Timer? _timer;
   Timer? _restartReconnectDelayTimer;
   var _reconnects = 1;
+  bool _hadLiveDesktop = false;
+  bool _manualWanQuality = false;
+  final _wan = WanStreamPolicy();
+  Future<void> _qualityWrites = Future.value();
+  bool get _mobileDesktop => isAndroid && parent.target?.connType == ConnType.defaultConn;
+  String _wanKey(String id) => 'wan-auto-low-$id';
+  bool smoothWan(String id) => bind.mainGetLocalOption(key: 'wan-smooth-$id') == 'Y';
+
+  Future<void> chooseSmoothWan(String id) => _queueQuality(() async {
+    _manualWanQuality = false;
+    _wan.reset();
+    await bind.mainSetLocalOption(key: _wanKey(id), value: '');
+    await bind.mainSetLocalOption(key: 'wan-smooth-$id', value: 'Y');
+    await bind.sessionSetCustomImageQuality(sessionId: sessionId,
+        value: WanStreamPolicy.smoothQuality(false));
+    await bind.sessionSetCustomFps(sessionId: sessionId, fps: WanStreamPolicy.smoothFps(false, direct: direct == true));
+  });
+
+  Future<void> _queueQuality(Future<void> Function() write) {
+    final next = _qualityWrites.then((_) => write());
+    _qualityWrites = next.catchError((Object e) { debugPrint('Session quality change failed: $e'); });
+    return _qualityWrites;
+  }
+
+  Future<void> setManualImageQuality(String id, String value) {
+    _manualWanQuality = true;
+    return _queueQuality(() async {
+      if (smoothWan(id) && direct == true) {
+        await bind.sessionSetCustomFps(sessionId: sessionId, fps: 60);
+      }
+      await bind.mainSetLocalOption(key: 'wan-smooth-$id', value: '');
+      await bind.mainSetLocalOption(key: _wanKey(id), value: '');
+      await bind.sessionSetImageQuality(sessionId: sessionId, value: value);
+    });
+  }
+
+  void _observeWan(String id, dynamic rawDelay) {
+    if (!_mobileDesktop || _manualWanQuality || !_hadLiveDesktop) return;
+    final delay = int.tryParse(rawDelay?.toString() ?? '');
+    if (delay == null) return;
+    final path = AdaptiveRoute.owns(id) ? AdaptiveRoute.pathRevision : 0;
+    final congested = _wan.observe(delay, path: path);
+    if (congested == null) return;
+    _queueQuality(() async {
+      bool live() => !_manualWanQuality && parent.target?.closed == false &&
+          parent.target?.id == id && (path == 0 || path == AdaptiveRoute.pathRevision);
+      if (!live()) return;
+      if (smoothWan(id)) {
+        await bind.sessionSetCustomImageQuality(sessionId: sessionId,
+            value: WanStreamPolicy.smoothQuality(congested));
+        if (live()) await bind.sessionSetCustomFps(sessionId: sessionId,
+            fps: WanStreamPolicy.smoothFps(congested, direct: direct == true));
+        return;
+      }
+      final key = _wanKey(id);
+      final ownsLow = bind.mainGetLocalOption(key: key) == 'Y';
+      final mode = await bind.sessionGetImageQuality(sessionId: sessionId);
+      if (!live()) return;
+      if (congested && mode == kRemoteImageQualityBalanced) {
+        await bind.mainSetLocalOption(key: key, value: 'Y');
+        if (live()) await bind.sessionSetImageQuality(sessionId: sessionId, value: kRemoteImageQualityLow);
+      } else if (!congested && ownsLow) {
+        if (mode == kRemoteImageQualityLow) {
+          await bind.sessionSetImageQuality(sessionId: sessionId, value: kRemoteImageQualityBalanced);
+        }
+        await bind.mainSetLocalOption(key: key, value: '');
+      }
+    });
+  }
+
   DateTime? _offlineReconnectStartTime;
   bool _androidDocumentPickerActive = false;
   bool _androidDocumentPickerInterruptedConnection = false;
@@ -248,6 +321,9 @@ class FfiModel with ChangeNotifier {
   bool get keyboard => _permissions['keyboard'] != false;
 
   clear() {
+    _hadLiveDesktop = false;
+    _manualWanQuality = false;
+    _wan.reset();
     _pi = PeerInfo();
     lastUserDisplay = null;
     _cancelPendingMonitorRestore();
@@ -344,6 +420,8 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'sync_platform_additions') {
         handlePlatformAdditions(evt, sessionId, peerId);
       } else if (name == 'connection_ready') {
+        _timer?.cancel();
+        _wan.reset();
         setConnectionType(peerId, evt['secure'] == 'true',
             evt['direct'] == 'true', evt['stream_type'] ?? '');
         resetRestartReconnectState();
@@ -394,6 +472,7 @@ class FfiModel with ChangeNotifier {
       } else if (name == 'on_client_remove') {
         parent.target?.serverModel.onClientRemove(evt);
       } else if (name == 'update_quality_status') {
+        _observeWan(peerId, evt['delay']);
         parent.target?.qualityMonitorModel.updateQualityStatus(evt);
       } else if (name == 'update_block_input_state') {
         updateBlockInputState(evt, peerId);
@@ -915,10 +994,13 @@ class FfiModel with ChangeNotifier {
     }
 
     if (type == 're-input-password') {
+      _timer?.cancel();
       wrongPasswordDialog(sessionId, dialogManager, type, title, text);
     } else if (type == 'input-2fa') {
+      _timer?.cancel();
       enter2FaDialog(sessionId, dialogManager);
     } else if (type == 'input-password') {
+      _timer?.cancel();
       enterPasswordDialog(sessionId, dialogManager);
     } else if (type == 'terminal-admin-login' ||
         type == 'terminal-admin-login-request-approval') {
@@ -959,6 +1041,9 @@ class FfiModel with ChangeNotifier {
       showWaitUacDialog(sessionId, dialogManager, type);
     } else if (type == 'elevation-error') {
       showElevationError(sessionId, type, title, text, dialogManager);
+    } else if (_mobileDesktop && WanStreamPolicy.retryDesktop(type, title, text,
+        hadDesktop: _hadLiveDesktop, homeEndpoint: peerId == PrimaryDisplayLease.configuredEndpoint || AdaptiveRoute.owns(peerId))) {
+      showMsgBox(sessionId, 'error', title, text, link, true, dialogManager);
     } else if (type == 'relay-hint' || type == 'relay-hint2') {
       showRelayHintDialog(sessionId, type, title, text, dialogManager, peerId);
     } else if (text == kMsgboxTextWaitingForImage) {
@@ -1096,7 +1181,7 @@ class FfiModel with ChangeNotifier {
       _timer = Timer(Duration(seconds: _reconnects), () {
         reconnect(dialogManager, sessionId, false);
       });
-      _reconnects *= 2;
+      _reconnects = _mobileDesktop ? WanStreamPolicy.nextDelay(_reconnects) : _reconnects * 2;
     } else {
       _reconnects = 1;
       _offlineReconnectStartTime = null;
@@ -1116,6 +1201,8 @@ class FfiModel with ChangeNotifier {
 
   void reconnect(OverlayDialogManager dialogManager, SessionID sessionId,
       bool forceRelay) {
+    _timer?.cancel();
+    if (parent.target?.closed != false) return;
     // Disable relative mouse mode before reconnecting to ensure cursor is released.
     parent.target?.inputModel.setRelativeMouseMode(false);
     _cancelPendingMonitorRestore();
@@ -1188,6 +1275,9 @@ class FfiModel with ChangeNotifier {
     }
 
     if (waitForFirstImage.isFalse) return;
+    // A second show under the same tag would orphan the first overlay: no dismiss can reach it.
+    clearWaitingForImage(dialogManager, sessionId);
+    waitForImageTimer?.cancel();
     dialogManager.show(
       (setState, close, context) => CustomAlertDialog(
           title: null,
@@ -1219,6 +1309,9 @@ class FfiModel with ChangeNotifier {
     // which will cause some messages to refresh the canvas and dismiss dialogs.
     // So we add a delay here to ensure the dialog is displayed.
     Future.delayed(Duration(milliseconds: 3000), () {
+      if (isAndroid && type == 'custom-nocancel' &&
+          (text == 'Enter privacy mode' || text == 'Exit privacy mode') &&
+          bind.mainGetLocalOption(key: 'remote-privacy-success-popup') != 'Y') return;
       showMsgBox(sessionId, type, title, text, link, hasRetry, dialogManager);
     });
   }
@@ -1452,6 +1545,20 @@ class FfiModel with ChangeNotifier {
             () => parent.target?._applyPendingMonitorRestore());
       }
       if (displays.isNotEmpty) {
+        if (!isCache && _mobileDesktop) {
+          _hadLiveDesktop = true;
+          // The login options may have been assembled before directness was
+          // known. Reapply the saved cap after the direct login completes.
+          if (direct == true) _queueQuality(() async {
+            if (parent.target?.closed != false || parent.target?.id != peerId) return;
+            if (await bind.sessionGetImageQuality(sessionId: sessionId) != kRemoteImageQualityCustom) return;
+            final saved = await bind.sessionGetOption(sessionId: sessionId, arg: 'custom-fps');
+            final fps = int.tryParse(saved ?? '');
+            if (fps != null && fps > 30 && fps <= 120) {
+              await bind.sessionSetCustomFps(sessionId: sessionId, fps: fps);
+            }
+          });
+        }
         _reconnects = 1;
         _offlineReconnectStartTime = null;
         resetRestartReconnectState();
@@ -1916,6 +2023,7 @@ class VirtualMouseMode with ChangeNotifier {
 }
 
 class ImageModel with ChangeNotifier {
+  int remoteFrameSerial = 0;
   ui.Image? _image;
 
   ui.Image? get image => _image;
@@ -2293,6 +2401,14 @@ class CanvasModel with ChangeNotifier {
   double get y => _y;
   double get scale => _scale;
   bool get locked => _locked;
+  bool _androidCanvasDrag = false;
+  bool get allowsGesturePan => !isAndroid || (_androidCanvasDrag && !locked);
+
+  Future<bool?> canvasDragPreference(bool? value) async {
+    final saved = await parent.target?.invokeMethodWithResult<bool>('canvas_priority', value);
+    _androidCanvasDrag = saved == true;
+    return saved;
+  }
   double get devicePixelRatio => _devicePixelRatio;
   Size get size => _size;
   ScrollStyle get scrollStyle => _scrollStyle;
@@ -2555,6 +2671,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   void moveDesktopMouse(double x, double y) {
+    if (!allowsGesturePan) return;
     if (size.width == 0 || size.height == 0) {
       return;
     }
@@ -2709,6 +2826,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   panX(double dx) {
+    if (!allowsGesturePan) return;
     _x += dx;
     if (isMobile) {
       isMobileCanvasChanged = true;
@@ -2726,6 +2844,7 @@ class CanvasModel with ChangeNotifier {
   }
 
   panY(double dy) {
+    if (!allowsGesturePan) return;
     _y += dy;
     if (isMobile) {
       isMobileCanvasChanged = true;
@@ -3379,7 +3498,7 @@ class CursorModel with ChangeNotifier {
       final maxCanvasCanMove = _displayOriginX +
           (displayRect?.width ?? 1280) -
           r.right.roundToDouble();
-      tryMoveCanvasX = _x + dx > cx && maxCanvasCanMove > 0;
+      tryMoveCanvasX = (parent.target?.canvasModel.allowsGesturePan ?? false) && _x + dx > cx && maxCanvasCanMove > 0;
       if (tryMoveCanvasX) {
         dx = min(dx, maxCanvasCanMove);
       } else {
@@ -3388,7 +3507,7 @@ class CursorModel with ChangeNotifier {
       }
     } else if (dx < 0) {
       final maxCanvasCanMove = _displayOriginX - r.left.roundToDouble();
-      tryMoveCanvasX = _x + dx < cx && maxCanvasCanMove < 0;
+      tryMoveCanvasX = (parent.target?.canvasModel.allowsGesturePan ?? false) && _x + dx < cx && maxCanvasCanMove < 0;
       if (tryMoveCanvasX) {
         dx = max(dx, maxCanvasCanMove);
       } else {
@@ -3401,7 +3520,7 @@ class CursorModel with ChangeNotifier {
       final mayCanvasCanMove = _displayOriginY +
           (displayRect?.height ?? 720) -
           r.bottom.roundToDouble();
-      tryMoveCanvasY = _y + dy > cy && mayCanvasCanMove > 0;
+      tryMoveCanvasY = (parent.target?.canvasModel.allowsGesturePan ?? false) && _y + dy > cy && mayCanvasCanMove > 0;
       if (tryMoveCanvasY) {
         dy = min(dy, mayCanvasCanMove);
       } else {
@@ -3410,7 +3529,7 @@ class CursorModel with ChangeNotifier {
       }
     } else if (dy < 0) {
       final mayCanvasCanMove = _displayOriginY - r.top.roundToDouble();
-      tryMoveCanvasY = _y + dy < cy && mayCanvasCanMove < 0;
+      tryMoveCanvasY = (parent.target?.canvasModel.allowsGesturePan ?? false) && _y + dy < cy && mayCanvasCanMove < 0;
       if (tryMoveCanvasY) {
         dy = max(dy, mayCanvasCanMove);
       } else {
@@ -4322,6 +4441,7 @@ class FFI {
   }
 
   Future<void> onEvent2UIRgba() async {
+    if (isAndroid) imageModel.remoteFrameSerial++;
     if (ffiModel.waitForImageDialogShow.isTrue) {
       ffiModel.waitForImageDialogShow.value = false;
       ffiModel.waitForImageTimer?.cancel();

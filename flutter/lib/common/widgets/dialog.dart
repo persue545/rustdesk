@@ -1448,24 +1448,33 @@ showSetOSPassword(
   bool login,
   OverlayDialogManager dialogManager,
   String? osPassword,
-  Function()? closeCallback,
+  Function()? closeCallback, {bool security = false}
 ) async {
   final controller = TextEditingController();
   osPassword ??=
       await bind.sessionGetOption(sessionId: sessionId, arg: 'os-password') ??
           '';
+  var lockAfter = security && bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: 'lock-after-session-end');
   var autoLogin =
-      await bind.sessionGetOption(sessionId: sessionId, arg: 'auto-login') !=
-          '';
+      (await bind.sessionGetOption(sessionId: sessionId, arg: 'auto-login') ?? '').isNotEmpty;
+  bool missingPassword = false;
+  if (security && !lockAfter) autoLogin = false;
   controller.text = osPassword;
-  dialogManager.show((setState, close, context) {
+  return dialogManager.show((setState, close, context) {
     closeWithCallback([dynamic]) {
       close();
       if (closeCallback != null) closeCallback();
     }
 
     submit() {
-      var text = controller.text.trim();
+      var text = controller.text;
+      if (security && autoLogin && text.isEmpty) {
+        setState(() => missingPassword = true);
+        return;
+      }
+      if (security && lockAfter != bind.sessionGetToggleOptionSync(sessionId: sessionId, arg: 'lock-after-session-end')) {
+        bind.sessionToggleOption(sessionId: sessionId, value: 'lock-after-session-end');
+      }
       bind.sessionPeerOption(
           sessionId: sessionId, name: 'os-password', value: text);
       bind.sessionPeerOption(
@@ -1483,13 +1492,25 @@ showSetOSPassword(
         mainAxisAlignment: MainAxisAlignment.center,
         children: [
           Icon(Icons.password_rounded, color: MyTheme.accent),
-          Text(translate('OS Password')).paddingOnly(left: 10),
+          Text(translate(security ? 'Security' : 'OS Password')).paddingOnly(left: 10),
         ],
       ),
       content: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
-          PasswordWidget(controller: controller),
+          if (security)
+            CheckboxListTile(
+              contentPadding: EdgeInsets.zero,
+              controlAffinity: ListTileControlAffinity.leading,
+              title: Text(translate('Lock after session end')),
+              value: lockAfter,
+              onChanged: (v) => setState(() {
+                lockAfter = v == true;
+                if (!lockAfter) autoLogin = false;
+              }),
+            ),
+          if (!security || autoLogin) PasswordWidget(controller: controller),
+          if (security && autoLogin && missingPassword && controller.text.isEmpty) Text(translate('Please enter your password')),
           CheckboxListTile(
             contentPadding: const EdgeInsets.all(0),
             dense: true,
@@ -1500,7 +1521,10 @@ showSetOSPassword(
             value: autoLogin,
             onChanged: (v) {
               if (v == null) return;
-              setState(() => autoLogin = v);
+              setState(() {
+                autoLogin = v;
+                if (security && v) lockAfter = true;
+              });
             },
           ),
         ],

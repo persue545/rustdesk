@@ -2,6 +2,8 @@ import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
+import 'android_mouse_release.dart';
+import 'android_wheel.dart';
 import 'package:flutter/foundation.dart';
 import 'dart:ui' as ui;
 
@@ -446,6 +448,7 @@ class InputModel {
   int _trackpadSpeed = kDefaultTrackpadSpeed;
   double _trackpadSpeedInner = kDefaultTrackpadSpeed / 100.0;
   var _trackpadScrollUnsent = Offset.zero;
+  double _horizontalPanRemainder = 0;
 
   // Mobile relative mouse delta accumulators (for slow/fine movements).
   double _mobileDeltaRemainderX = 0.0;
@@ -462,6 +465,7 @@ class InputModel {
   int _pressedMouseButtons = 0;
   Offset lastMousePos = Offset.zero;
   int _lastWheelTsUs = 0;
+  final _androidWheel = AndroidWheel();
 
   // Wheel acceleration thresholds.
   static const int _wheelAccelFastThresholdUs = 40000; // 40ms
@@ -1413,6 +1417,82 @@ class InputModel {
     await sendMouse('up', button);
   }
 
+  bool _remoteWheelFocused = false;
+  int _wheelEpoch = 0;
+  bool get remoteWheelFocused => _remoteWheelFocused;
+  set remoteWheelFocused(bool focused) {
+    if (_remoteWheelFocused == focused) return;
+    _remoteWheelFocused = focused;
+    if (!focused) {
+      // A quick blur/refocus must not replay old wheel input.
+      _wheelEpoch++;
+      _androidWheel.clear();
+      _horizontalPanRemainder = 0;
+    }
+  }
+
+  bool horizontalWheelCompatibility = true;
+  Future<void> _wheelQueue = Future.value();
+  int _pendingWheelBatches = 0;
+
+  bool get _useShiftWheel =>
+      peerPlatform == kPeerPlatformWindows &&
+      horizontalWheelCompatibility &&
+      !ctrl && !alt && !command;
+
+  bool get _canSendWheel =>
+      remoteWheelFocused &&
+      parent.target != null &&
+      keyboardPerm &&
+      !isViewOnly &&
+      !isViewCamera;
+
+  void onAndroidRemoteWheel(int ticks, {bool horizontal = false}) {
+    if (ticks == 0 || !_canSendWheel || _pendingWheelBatches >= 6) return;
+    final useShift = horizontal && _useShiftWheel;
+    final count = ticks.abs().clamp(0, 5);
+    final x = horizontal && !useShift ? ticks.sign : 0;
+    final message = jsonEncode({
+      'type': 'wheel',
+      'x': x.toString(),
+      'y': (x == 0 ? ticks.sign : 0).toString(),
+      if (useShift) 'shift': 'true',
+    });
+
+    // Keep ordinary scrolling immediate unless a synthetic Shift is pending.
+    if (!useShift && _pendingWheelBatches == 0) {
+      for (var i = 0; i < count; i++) {
+        bind.sessionSendMouse(sessionId: sessionId, msg: message);
+      }
+      return;
+    }
+
+    final epoch = _wheelEpoch;
+    bool active() =>
+        epoch == _wheelEpoch && _canSendWheel && (!useShift || _useShiftWheel);
+    _pendingWheelBatches++;
+    _wheelQueue = _wheelQueue.then((_) async {
+      if (!active()) return;
+      final ownShift = useShift && !shift;
+      Future<void> key(bool down) => bind.sessionInputKey(
+          sessionId: sessionId, name: 'VK_SHIFT', down: down, press: false,
+          alt: false, ctrl: false, shift: false, command: false);
+      try {
+        if (ownShift) await key(true);
+        for (var i = 0; i < count && active(); i++) {
+          await bind.sessionSendMouse(sessionId: sessionId, msg: message);
+        }
+      } finally {
+        // Even on focus loss or transport failure, release only our own key.
+        if (ownShift && !shift) await key(false);
+      }
+    }).catchError((Object error) {
+      debugPrint('Android wheel delivery failed: ${error.runtimeType}');
+    }).whenComplete(() {
+      _pendingWheelBatches--;
+    });
+  }
+
   /// Send scroll event with scroll distance [y].
   Future<void> scroll(int y) async {
     if (isViewCamera) return;
@@ -1459,6 +1539,7 @@ class InputModel {
     _pointerMovedAfterEnter = false;
     _pointerInsideImage = enter;
     _lastWheelTsUs = 0;
+    _androidWheel.clear();
 
     // Track active model for side button events (Linux).
     if (enter) {
@@ -1633,6 +1714,7 @@ class InputModel {
   }
 
   void onPointerPanZoomStart(PointerPanZoomStartEvent e) {
+    _horizontalPanRemainder = 0;
     _lastScale = 1.0;
     _stopFling = true;
     if (isViewOnly) return;
@@ -1660,6 +1742,15 @@ class InputModel {
       }
     }
 
+    if (isAndroid && _useShiftWheel && e.panDelta.dx.abs() > e.panDelta.dy.abs()) {
+      _horizontalPanRemainder += e.panDelta.dx;
+      final ticks = (_horizontalPanRemainder / 16).truncate();
+      _horizontalPanRemainder -= ticks * 16;
+      _trackpadLastDelta = Offset.zero;
+      if (ticks != 0) onAndroidRemoteWheel(ticks, horizontal: true);
+      return;
+    }
+    _horizontalPanRemainder = 0;
     var delta = e.panDelta * _trackpadSpeedInner;
     if (isMacOS && peerPlatform == kPeerPlatformWindows) {
       delta *= _trackpadAdjustMacToWin;
@@ -1873,7 +1964,7 @@ class InputModel {
     }
   }
 
-  void onPointUpImage(PointerUpEvent e) {
+  void onPointUpImage(PointerEvent e) {
     if (isDesktop) _queryOtherWindowCoords = false;
     if (isViewOnly && !showMyCursor) return;
     if (isViewCamera) return;
@@ -1883,6 +1974,20 @@ class InputModel {
     }
 
     if (e.kind != ui.PointerDeviceKind.mouse) return;
+    if (isAndroid) {
+      final held = _lastButtons;
+      _lastButtons = 0;
+      for (final button in androidMouseReleases(e, held)) {
+        final release = {'type': _kMouseEventUp, 'buttons': button};
+        if (_relativeMouse.enabled.value) {
+          _pressedMouseButtons &= ~button;
+          _relativeMouse.sendRelativeMouseButton(release);
+        } else {
+          handleMouse(release, _pointerPositionForRemoteCanvas(e));
+        }
+      }
+      return;
+    }
     if (isPhysicalMouse.value) {
       // In relative mouse mode, send button events without position.
       // Use _relativeMouse.enabled.value consistently with the guard above.
@@ -1998,9 +2103,13 @@ class InputModel {
           }
         }
       }
-      var dx = rawDx.toInt();
-      var dy = rawDy.toInt();
-      if (rawDx.abs() > rawDy.abs()) {
+      final delta = isAndroid
+          ? _androidWheel.consume(e.device, e.scrollDelta, e.timeStamp)
+          : e.scrollDelta;
+      var dx = delta.dx.toInt();
+      var dy = delta.dy.toInt();
+      if (dx == 0 && dy == 0) return;
+      if (delta.dx.abs() > delta.dy.abs()) {
         dy = 0;
       } else {
         dx = 0;
@@ -2014,6 +2123,10 @@ class InputModel {
         dy = -accel;
       } else if (dy < 0) {
         dy = accel;
+      }
+      if (isAndroid && ((dx != 0 && _useShiftWheel) || _pendingWheelBatches > 0)) {
+        onAndroidRemoteWheel(dx != 0 ? dx : dy, horizontal: dx != 0);
+        return;
       }
       bind.sessionSendMouse(
           sessionId: sessionId,
@@ -2140,8 +2253,7 @@ class InputModel {
   }) {
     if (isViewCamera) return null;
     final buttons = evt['buttons'];
-    final isMatchingMouseUp = (isDesktop || isWebDesktop) &&
-        evt['type'] == _kMouseEventUp &&
+    final isMatchingMouseUp = evt['type'] == _kMouseEventUp &&
         buttons is int &&
         mouseButtonsToPeer(buttons).isNotEmpty &&
         _pressedMouseButtons & buttons != 0;
@@ -2150,6 +2262,17 @@ class InputModel {
     // Cursor ownership may change between a forwarded down and its up.
     if (_checkPeerControlProtected(x, y) && !isMatchingMouseUp) {
       return null;
+    }
+    // A matching release carries no coordinates. It must also reach the peer
+    // outside the canvas, including right, middle and side button releases.
+    if (isMatchingMouseUp) {
+      _pressedMouseButtons &= ~buttons;
+      return {
+        'type': kMouseEventTypeUp,
+        'buttons': mouseButtonsToPeer(buttons),
+        'x': '0',
+        'y': '0',
+      };
     }
 
     var type = kMouseEventTypeDefault;
@@ -2190,9 +2313,6 @@ class InputModel {
     if (pos == null) {
       return null;
     }
-    if (isMatchingMouseUp) {
-      _pressedMouseButtons &= ~buttons;
-    }
     if (type != '') {
       evt['x'] = '0';
       evt['y'] = '0';
@@ -2203,7 +2323,7 @@ class InputModel {
 
     if (buttons is int) {
       evt['buttons'] = mouseButtonsToPeer(buttons);
-      if ((isDesktop || isWebDesktop) &&
+      if ((isDesktop || isWebDesktop || isAndroid) &&
           type == kMouseEventTypeDown &&
           evt['buttons'] != '') {
         _pressedMouseButtons |= buttons;

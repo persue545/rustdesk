@@ -35,6 +35,8 @@ class OnlineStatusWidget extends StatefulWidget {
 class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   final _svcStopped = Get.find<RxBool>(tag: 'stop-service');
   final _svcIsUsingPublicServer = true.obs;
+  final _directAccessEnabled = false.obs;
+  bool get _active => stateGlobal.videoConnCount.value > 0;
   Timer? _updateTimer;
 
   double get em => 14.0;
@@ -117,12 +119,13 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
               width: 8,
               decoration: BoxDecoration(
                 borderRadius: BorderRadius.circular(4),
-                color: _svcStopped.value ||
-                        stateGlobal.svcStatus.value == SvcStatus.connecting
-                    ? kColorWarn
-                    : (stateGlobal.svcStatus.value == SvcStatus.ready
-                        ? Color.fromARGB(255, 50, 190, 166)
-                        : Color.fromARGB(255, 224, 79, 95)),
+                color: _active
+                    ? const Color(0xff32bea6)
+                    : _svcStopped.value || stateGlobal.svcStatus.value == SvcStatus.connecting
+                        ? kColorWarn
+                        : stateGlobal.svcStatus.value == SvcStatus.ready
+                            ? const Color(0xff32bea6)
+                            : _directAccessEnabled.value ? kColorWarn : const Color(0xffe04f5f),
               ),
             ).marginSymmetric(horizontal: em),
             Container(
@@ -156,7 +159,12 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   _buildConnStatusMsg() {
     widget.onSvcStatusChanged?.call();
     return Text(
-      _svcStopped.value
+      _active
+          ? "${translate('Connected')} · ${stateGlobal.videoConnCount.value}"
+          : !_svcStopped.value && _directAccessEnabled.value &&
+              stateGlobal.svcStatus.value != SvcStatus.ready
+              ? "✓ ${translate('Enable direct IP access')} · ${translate('ID Server')} ${stateGlobal.svcStatus.value == SvcStatus.connecting ? '…' : '×'}"
+          : _svcStopped.value
           ? translate("Service is not running")
           : stateGlobal.svcStatus.value == SvcStatus.connecting
               ? translate("connecting_status")
@@ -170,6 +178,8 @@ class _OnlineStatusWidgetState extends State<OnlineStatusWidget> {
   updateStatus() async {
     final status =
         jsonDecode(await bind.mainGetConnectStatus()) as Map<String, dynamic>;
+    _directAccessEnabled.value = option2bool(kOptionDirectServer,
+        bind.mainGetOptionSync(key: kOptionDirectServer));
     final statusNum = status['status_num'] as int;
     if (statusNum == 0) {
       stateGlobal.svcStatus.value = SvcStatus.connecting;

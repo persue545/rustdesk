@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_hbb/common.dart';
+import 'package:flutter_hbb/mobile/widgets/canvas_priority_button.dart';
 import 'package:flutter_hbb/models/input_model.dart';
 import 'package:flutter_hbb/models/model.dart';
 import 'package:get/get.dart';
@@ -83,6 +84,8 @@ class _GestureHelpState extends State<GestureHelp> {
       final n = (size.width / (minWidth + 2 * space)).floor();
       width = size.width / n - 2 * space;
     }
+    final canvasMove = GestureInfo(width, GestureIcons.iconGestureFDrag,
+        translate("Two-Finger Move"), translate("Canvas Move"));
     return Center(
         child: Padding(
             padding: const EdgeInsets.symmetric(vertical: 12.0),
@@ -301,11 +304,7 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconGestureFThreeFingers,
                               translate("Three-Finger vertically"),
                               translate("Mouse Wheel")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFDrag,
-                              translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                          canvasMove,
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,
@@ -333,11 +332,13 @@ class _GestureHelpState extends State<GestureHelp> {
                               GestureIcons.iconGestureFThreeFingers,
                               translate("Three-Finger vertically"),
                               translate("Mouse Wheel")),
-                          GestureInfo(
-                              width,
-                              GestureIcons.iconGestureFDrag,
-                              translate("Two-Finger Move"),
-                              translate("Canvas Move")),
+                          if (isAndroid)
+                            CanvasPriorityButton(
+                              preference: gFFI.canvasModel.canvasDragPreference,
+                              child: canvasMove,
+                            )
+                          else
+                            canvasMove,
                           GestureInfo(
                               width,
                               GestureIcons.iconGesturePinch,

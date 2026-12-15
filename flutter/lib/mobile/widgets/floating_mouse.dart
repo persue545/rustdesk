@@ -317,7 +317,14 @@ class _FloatingMouseState extends State<FloatingMouse> {
     final RenderBox? renderBox =
         _cursorPaintKey.currentContext?.findRenderObject() as RenderBox?;
     if (renderBox != null) {
-      return renderBox.localToGlobal(Offset.zero);
+      // The handle is in window coordinates. Match the canvas conversion
+      // used by InputModel._pointerPositionForRemoteCanvas.
+      final mediaData = MediaQueryData.fromView(View.of(context));
+      final position = renderBox.localToGlobal(Offset.zero);
+      return Offset(
+        position.dx - mediaData.padding.left,
+        position.dy - mediaData.padding.top - _canvasModel.getAdjustY(),
+      );
     } else {
       return _position;
     }

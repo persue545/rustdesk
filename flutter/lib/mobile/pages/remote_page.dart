@@ -1,4 +1,6 @@
+import '../widgets/session_security.dart';
 import 'dart:async';
+import '../widgets/adaptive_route.dart';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
@@ -24,6 +26,10 @@ import '../../models/platform_model.dart';
 import '../../models/shortcut_model.dart';
 import '../../utils/image.dart';
 import '../widgets/dialog.dart';
+import '../widgets/primary_display_lease.dart';
+import '../widgets/session_privacy_panel.dart';
+import '../widgets/session_more_button.dart';
+import '../widgets/privacy_wallpaper.dart';
 import '../widgets/custom_scale_widget.dart';
 
 final initText = '1' * 1024;
@@ -88,6 +94,13 @@ class RemotePage extends StatefulWidget {
 }
 
 class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
+  late final _wall = PrivacyWallpaper(_displayLease.host, () => mounted &&
+      !gFFI.ffiModel.viewOnly && gFFI.ffiModel.keyboard &&
+      gFFI.ffiModel.permissions['privacy_mode'] != false &&
+      PrivacyModeState.find(widget.id).isEmpty,
+      canSwitch: () => mounted && !gFFI.ffiModel.viewOnly && gFFI.ffiModel.keyboard &&
+          gFFI.ffiModel.permissions['privacy_mode'] != false);
+  late final _displayLease = PrimaryDisplayLease(widget.id, (s) { if (mounted) showToast(s); });
   Timer? _timer;
   bool _showBar = !isWebDesktop;
   bool _showGestureHelp = false;
@@ -122,6 +135,10 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   @override
   void initState() {
     super.initState();
+    if (isAndroid) {
+      gFFI.inputModel.horizontalWheelCompatibility =
+          bind.mainGetLocalOption(key: 'horizontal-wheel-mode') != 'native';
+    }
     gFFI.ffiModel.updateEventListener(sessionId, widget.id);
     gFFI.start(
       widget.id,
@@ -138,6 +155,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     WakelockManager.enable(_uniqueKey);
     _physicalFocusNode.requestFocus();
     HardwareKeyboard.instance.addHandler(_handleLocalKeyEvent);
+    if (isAndroid) FocusManager.instance.addListener(_onSessionFocusChanged);
     gFFI.inputModel.listenToMouse(true);
     gFFI.qualityMonitorModel.checkShowQualityMonitor(sessionId);
     keyboardSubscription =
@@ -159,6 +177,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       // side effect of registering callbacks (inside toolbarControls) is
       // what we want here.
       if (mounted) {
+        if (isAndroid && !gFFI.ffiModel.viewOnly && gFFI.ffiModel.pi.platform == kPeerPlatformWindows) {
+          _displayLease.firstFrame();
+          _wall.restorePreference();
+        }
+        if (isAndroid) {
+          gFFI.canvasModel.canvasDragPreference(null);
+          WidgetsBinding.instance.addPostFrameCallback((_) => _restorePhysicalFocus());
+        }
         toolbarControls(context, widget.id, gFFI);
         // Mobile has no DesktopTabController, so tab-switch shortcuts will
         // log a no-handler debug line if a user binds one.
@@ -186,6 +212,14 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
 
   @override
   Future<void> dispose() async {
+    if (isAndroid) {
+      inputModel.remoteWheelFocused = false;
+      FocusManager.instance.removeListener(_onSessionFocusChanged);
+      gFFI.invokeMethod('remote_input_focus', false);
+    }
+    _wall.dispose();
+    _displayLease.dispose();
+    if (AdaptiveRoute.owns(widget.id)) unawaited(AdaptiveRoute.stop());
     HardwareKeyboard.instance.removeHandler(_handleLocalKeyEvent);
     WidgetsBinding.instance.removeObserver(this);
     // Close the session up-front. `gFFI.close()` below only calls `sessionClose`
@@ -227,7 +261,45 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.resumed) {
       trySyncClipboard();
+      WidgetsBinding.instance.addPostFrameCallback((_) => _restorePhysicalFocus());
     }
+  }
+
+  // Closing an overlay can leave primary focus on a scope with no key handler.
+  // Defer until the focus transfer settles and leave local controls alone.
+  void _onSessionFocusChanged() {
+    final node = FocusManager.instance.primaryFocus;
+    if (node != null && node is! FocusScopeNode) return;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      final current = FocusManager.instance.primaryFocus;
+      if (current == null || current is FocusScopeNode) _restorePhysicalFocus();
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  void _restorePhysicalFocus() {
+    if (!mounted || !isAndroid || _showEdit || _showGestureHelp ||
+        !gFFI.ffiModel.pi.isSet.isTrue || gFFI.ffiModel.waitForFirstImage.isTrue ||
+        ModalRoute.of(context)?.isCurrent != true || gFFI.dialogManager.hasOpenDialog ||
+        gFFI.chatModel.chatWindowOverlayEntry != null || _physicalFocusNode.context == null) return;
+    if (!_physicalFocusNode.hasPrimaryFocus) {
+      _physicalFocusNode.requestFocus();
+    } else {
+      _syncNativeFocus();
+    }
+  }
+
+  bool? _lastNativeFocus;
+
+  void _syncNativeFocus() {
+    if (!mounted || !isAndroid) return;
+    final active = _physicalFocusNode.hasPrimaryFocus && !_showEdit &&
+        !gFFI.ffiModel.waitForFirstImage.isTrue && !gFFI.ffiModel.viewOnly &&
+        gFFI.ffiModel.keyboard && !gFFI.dialogManager.hasOpenDialog;
+    inputModel.remoteWheelFocused = active;
+    if (_lastNativeFocus == active) return;
+    _lastNativeFocus = active;
+    gFFI.invokeMethod('remote_input_focus', active);
   }
 
   // For client side
@@ -292,6 +364,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         gFFI.invokeMethod("enable_soft_keyboard", false);
       }
 
+      if (mounted && isAndroid) {
+        if (_showEdit) setState(() => _showEdit = false);
+        _restorePhysicalFocus();
+      }
+
       // Workaround for iOS: physical keyboard input fails after virtual keyboard is hidden
       // https://github.com/flutter/flutter/issues/39900
       // https://github.com/rustdesk/rustdesk/discussions/11843#discussioncomment-13499698 - Virtual keyboard issue
@@ -306,11 +383,12 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
           });
         });
       }
-    } else {
+    } else if (!isAndroid || _showEdit) {
       _iosKeyboardWorkaroundTimer?.cancel();
       _iosKeyboardWorkaroundTimer = null;
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!mounted || (isAndroid && !_showEdit)) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -475,6 +553,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       setState(() => _showEdit = true);
       _timer?.cancel();
       _timer = Timer(kMobileDelaySoftKeyboardFocus, () {
+        if (!mounted || (isAndroid && !_showEdit)) return;
         SystemChrome.setEnabledSystemUIMode(SystemUiMode.manual,
             overlays: SystemUiOverlay.values);
         _mobileFocusNode.requestFocus();
@@ -566,12 +645,24 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                               }
                               return Container(
                                 color: MyTheme.canvasColor,
-                                child: inputModel.isPhysicalMouse.value
-                                    ? getBodyForMobile()
-                                    : RawTouchGestureDetectorRegion(
-                                        child: getBodyForMobile(),
-                                        ffi: gFFI,
-                                      ),
+                                child: withKeyHelpTools(
+                                  // Android needs the recognizer on the initial down,
+                                  // even if the previous event came from a mouse.
+                                  !isAndroid && inputModel.isPhysicalMouse.value
+                                      ? getBodyForMobile()
+                                      : RawTouchGestureDetectorRegion(
+                                          ffi: gFFI,
+                                          child: Listener(
+                                            onPointerDown: (_) => _restorePhysicalFocus(),
+                                            onPointerHover: (_) {
+                                              if (!_physicalFocusNode.hasPrimaryFocus) {
+                                                _restorePhysicalFocus();
+                                              }
+                                            },
+                                            child: getBodyForMobile(),
+                                          ),
+                                        ),
+                                ),
                               );
                             }),
                           ),
@@ -596,10 +687,56 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
       child: gFFI.ffiModel.pi.isSet.isTrue
           ? RawKeyFocusScope(
               focusNode: _physicalFocusNode,
+              onFocusChange: (_) => _syncNativeFocus(),
               inputModel: inputModel,
               child: child)
           : child,
     );
+  }
+
+  bool get _canPickWallpaper => _displayLease.host != null && !_wall.busy.value && _wall.canSwitch() &&
+      !gFFI.ffiModel.waitForFirstImage.value && PrivacyModeState.find(widget.id).value != virtualPrivacy;
+
+  void _pickWallpaper(String style) {
+    if (!_canPickWallpaper) return;
+    final state = PrivacyModeState.find(widget.id);
+    if (state.isEmpty) {
+      if (_wall.allowed() && _wall.confirmedStyle != style) _wall.choose(style);
+      return;
+    }
+    final options = toolbarPrivacyMode(state, context, widget.id, gFFI);
+    for (final option in options) {
+      if (option.value == true && option.onChanged != null) {
+        _wall.switchFromNative(style, state, () => option.onChanged!.call(false));
+        return;
+      }
+    }
+  }
+
+  void _showWallpaperGallery() {
+    showDialog<void>(context: context, builder: (context) => AlertDialog(
+      scrollable: true,
+      title: const Text('隐私壁纸'),
+      content: SizedBox(width: 500, child: Obx(() => Column(mainAxisSize: MainAxisSize.min, children: [
+        if (_displayLease.host == null)
+          const Text('这条连接未接入电脑显示助手。返回首页，点「连接我的电脑」即可使用。')
+        else if (!_wall.canSwitch())
+          const Text('当前会话没有隐私屏控制权限。')
+        else if (PrivacyModeState.find(widget.id).value == virtualPrivacy)
+          const Text('实体屏已停用，当前保留黑屏。')
+        else if (_wall.message.value.isNotEmpty) Text(_wall.message.value),
+        WallpaperGallery(selectedStyle: _wall.confirmedStyle,
+          pendingStyle: _wall.busy.value ? _wall.requested : null,
+          onSelect: _canPickWallpaper ? _pickWallpaper : null),
+      ]))),
+      actions: [WallpaperGalleryActions(wall: _wall, onDone: () => Navigator.pop(context),
+        nativeState: PrivacyModeState.find(widget.id), releaseNative: () {
+          final options = toolbarPrivacyMode(PrivacyModeState.find(widget.id), context, widget.id, gFFI);
+          for (final option in options) {
+            if (option.value == true) { option.onChanged?.call(false); break; }
+          }
+        })],
+    )).whenComplete(() { if (mounted) { _disableAndroidSoftKeyboard(); _restorePhysicalFocus(); } });
   }
 
   Widget getBottomAppBar() {
@@ -611,7 +748,11 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
         mainAxisSize: MainAxisSize.max,
         mainAxisAlignment: MainAxisAlignment.spaceBetween,
         children: <Widget>[
-          Row(
+                    if (isAndroid && ffiModel.pi.platform == kPeerPlatformWindows)
+                      Obx(() => PrivacyToolbarButton(status: _wall.indicator.value == PrivacyIndicator.idle &&
+                            PrivacyModeState.find(widget.id).isNotEmpty ? PrivacyIndicator.protected : _wall.indicator.value, onGallery: _showWallpaperGallery,
+                        onBlack: _canPickWallpaper ? () => _pickWallpaper('black') : null)),
+          Flexible(child: SingleChildScrollView(scrollDirection: Axis.horizontal, child: Row(
               children: <Widget>[
                     IconButton(
                       color: Colors.white,
@@ -625,7 +766,7 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                       icon: Icon(Icons.tv),
                       onPressed: () {
                         setState(() => _showEdit = false);
-                        showOptions(context, widget.id, gFFI.dialogManager);
+                        showOptions(context, widget.id, gFFI.dialogManager, _displayLease, _showWallpaperGallery).whenComplete(_restorePhysicalFocus);
                       },
                     )
                   ] +
@@ -678,16 +819,13 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                                   ))
                         ]) +
                   [
-                    IconButton(
-                      color: Colors.white,
-                      icon: Icon(Icons.more_vert),
-                      onPressed: () {
-                        setState(() => _showEdit = false);
-                        showActions(widget.id);
-                      },
+                    SessionMoreButton(
+                      onOpened: () => setState(() => _showEdit = false),
+                      items: (_) => _actionItems(widget.id),
                     ),
-                  ]),
-          Obx(() => IconButton(
+                  ]))),
+          Row(mainAxisSize: MainAxisSize.min, children: [
+            Obx(() => IconButton(
                 color: Colors.white,
                 icon: Icon(Icons.expand_more),
                 onPressed: gFFI.ffiModel.waitForFirstImage.isTrue
@@ -696,15 +834,69 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                         setState(() => _showBar = !_showBar);
                       },
               )),
+          if (ffiModel.pi.platform == kPeerPlatformWindows && ffiModel.keyboard && !ffiModel.viewOnly)
+            TextButton.icon(
+              style: TextButton.styleFrom(foregroundColor: Colors.white),
+              icon: const Icon(Icons.security, size: 18),
+              label: const Text('安全'),
+              onPressed: _openSessionSecurity,
+            ),
+          ]),
         ],
       ),
     );
+  }
+
+  Future<void> _openSessionSecurity() async {
+    final sid = sessionId;
+    const lockOption = 'lock-after-session-end';
+    setState(() => _showEdit = false);
+    _physicalFocusNode.unfocus();
+    if (isAndroid) await gFFI.invokeMethod('enable_soft_keyboard', true);
+    if (!mounted) return;
+    try {
+      await showDialog<bool>(context: context, barrierDismissible: false, builder: (_) =>
+        SessionSecurity(read: () async => (
+          lock: bind.sessionGetToggleOptionSync(sessionId: sid, arg: lockOption),
+          unlock: (await bind.sessionGetOption(sessionId: sid, arg: 'auto-login') ?? '').isNotEmpty,
+          hasPassword: (await bind.sessionGetOption(sessionId: sid, arg: 'os-password') ?? '').isNotEmpty,
+        ), save: (lock, unlock, replacement) async {
+          if (replacement != null) {
+            await bind.sessionPeerOption(sessionId: sid, name: 'os-password', value: replacement);
+          }
+          if (lock != bind.sessionGetToggleOptionSync(sessionId: sid, arg: lockOption)) {
+            await bind.sessionToggleOption(sessionId: sid, value: lockOption);
+          }
+          await bind.sessionPeerOption(sessionId: sid, name: 'auto-login', value: unlock ? 'Y' : '');
+        }));
+    } finally {
+      if (mounted) {
+        _disableAndroidSoftKeyboard();
+        _restorePhysicalFocus();
+      }
+    }
   }
 
   bool get showCursorPaint =>
       !gFFI.ffiModel.isPeerAndroid &&
       !gFFI.canvasModel.cursorEmbedded &&
       !gFFI.inputModel.relativeMouseMode.value;
+
+  // Keep the special-key bar outside the canvas gesture arena. The cursor
+  // and touch-mode mouse still paint above the bar.
+  Widget withKeyHelpTools(Widget body) => Stack(children: [
+        Positioned.fill(child: body),
+        Obx(() {
+          final chatKeyboardRequested =
+              gFFI.chatModel.softKeyboardRequested.value;
+          return KeyHelpTools(
+              keyboardIsVisible: keyboardVisibilityController.isVisible &&
+                  (_showEdit || chatKeyboardRequested),
+              showGestureHelp: _showGestureHelp);
+        }),
+        if (showCursorPaint) CursorPaint(widget.id),
+        if (gFFI.ffiModel.touchMode) FloatingMouse(ffi: gFFI),
+      ]);
 
   Widget getBodyForMobile() {
     return Container(
@@ -715,16 +907,9 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
             Positioned(
               top: 10,
               right: 10,
-              child: QualityMonitor(gFFI.qualityMonitorModel),
+              child: QualityMonitor(gFFI.qualityMonitorModel,
+                  routeHost: widget.forceRelay == true ? null : _displayLease.host),
             ),
-            Obx(() {
-              final chatKeyboardRequested =
-                  gFFI.chatModel.softKeyboardRequested.value;
-              return KeyHelpTools(
-                  keyboardIsVisible: keyboardVisibilityController.isVisible &&
-                      (_showEdit || chatKeyboardRequested),
-                  showGestureHelp: _showGestureHelp);
-            }),
             SizedBox(
               width: 0,
               height: 0,
@@ -756,14 +941,8 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
                     ).workaroundFreezeLinuxMint(),
             ),
           ];
-          if (showCursorPaint) {
-            paints.add(CursorPaint(widget.id));
-          }
-          if (gFFI.ffiModel.touchMode) {
-            paints.add(FloatingMouse(
-              ffi: gFFI,
-            ));
-          } else {
+          // Hold-and-drag needs both pointers in the same gesture region.
+          if (!gFFI.ffiModel.touchMode) {
             paints.add(FloatingMouseWidgets(
               ffi: gFFI,
             ));
@@ -821,44 +1000,28 @@ class _RemotePageState extends State<RemotePage> with WidgetsBindingObserver {
     ];
   }
 
-  void showActions(String id) async {
-    final size = MediaQuery.of(context).size;
-    final x = 120.0;
-    final y = size.height;
-    final mobileActionMenus = _getMobileActionMenus();
-    final menus = toolbarControls(context, id, gFFI);
-
-    final List<PopupMenuEntry<int>> more = [
-      ...mobileActionMenus
-          .asMap()
-          .entries
-          .map((e) =>
-              PopupMenuItem<int>(child: e.value.getChild(), value: e.key))
-          .toList(),
-      if (mobileActionMenus.isNotEmpty) PopupMenuDivider(),
-      ...menus
-          .asMap()
-          .entries
-          .map((e) => PopupMenuItem<int>(
-              child: e.value.getChild(),
-              value: e.key + mobileActionMenus.length))
-          .toList(),
+  List<PopupMenuEntry<VoidCallback>> _actionItems(String id) {
+    final mobile = _getMobileActionMenus();
+    PopupMenuItem<VoidCallback> item(TTextMenu action) => PopupMenuItem(
+          value: action.onPressed,
+          enabled: action.onPressed != null,
+          child: action.getChild(),
+        );
+    return [
+      if (isAndroid && gFFI.ffiModel.pi.platform == kPeerPlatformWindows)
+        CheckedPopupMenuItem<VoidCallback>(
+          checked: inputModel.horizontalWheelCompatibility,
+          child: const Text('横向滚动兼容模式（Shift＋滚轮）'),
+          value: () {
+            final enabled = !inputModel.horizontalWheelCompatibility;
+            inputModel.horizontalWheelCompatibility = enabled;
+            bind.mainSetLocalOption(key: 'horizontal-wheel-mode', value: enabled ? 'shift' : 'native');
+          },
+        ),
+      ...mobile.map(item),
+      if (mobile.isNotEmpty) const PopupMenuDivider(),
+      ...toolbarControls(context, id, gFFI).map(item),
     ];
-    () async {
-      var index = await showMenu(
-        context: context,
-        position: RelativeRect.fromLTRB(x, y, x, y),
-        items: more,
-        elevation: 8,
-      );
-      if (index != null) {
-        if (index < mobileActionMenus.length) {
-          mobileActionMenus[index].onPressed?.call();
-        } else if (index < mobileActionMenus.length + more.length) {
-          menus[index - mobileActionMenus.length].onPressed?.call();
-        }
-      }
-    }();
   }
 
   void _registerMobileChatShortcut() {
@@ -1278,8 +1441,8 @@ class CursorPaint extends StatelessWidget {
   }
 }
 
-void showOptions(
-    BuildContext context, String id, OverlayDialogManager dialogManager) async {
+Future<void> showOptions(
+    BuildContext context, String id, OverlayDialogManager dialogManager, PrimaryDisplayLease lease, VoidCallback openPrivacy) async {
   var displays = <Widget>[];
   final pi = gFFI.ffiModel.pi;
   final image = gFFI.ffiModel.getConnectionImageText();
@@ -1351,16 +1514,30 @@ void showOptions(
             onChanged: (value) => gFFI.canvasModel.setLocked(value == true)));
   }
 
+  if (isAndroid && lease.host != null && pi.platform == kPeerPlatformWindows && !gFFI.ffiModel.viewOnly) {
+    final primaryOnly = lease.enabled.obs;
+    displays.insert(0, Obx(() => SwitchListTile(
+      title: const Text('远控时仅用主屏'),
+      subtitle: const Text('本次连接使用主屏，关闭可切换其他屏幕'),
+      value: primaryOnly.value,
+      onChanged: privacyModeState.isNotEmpty ? null : (value) {
+        lease.choose(value);
+        primaryOnly.value = value;
+      },
+    )));
+
+  }
+  final windowsPrivacy = isAndroid && pi.platform == kPeerPlatformWindows;
   List<TToggleMenu> privacyModeList = [];
   if ((gFFI.ffiModel.pi.features.privacyMode && gFFI.ffiModel.keyboard) ||
       privacyModeState.isNotEmpty) {
     privacyModeList = toolbarPrivacyMode(privacyModeState, context, id, gFFI);
-    if (privacyModeList.length == 1) {
+    if (!windowsPrivacy && privacyModeList.length == 1) {
       displayToggles.add(privacyModeList[0]);
     }
   }
 
-  dialogManager.show((setState, close, context) {
+  await dialogManager.show((setState, close, context) {
     var viewStyle =
         (viewStyleRadios.isNotEmpty ? viewStyleRadios[0].groupValue : '').obs;
     var imageQuality =
@@ -1448,8 +1625,18 @@ void showOptions(
       ...displayTogglesList,
     ];
 
+    final virtualMenu = getVirtualDisplayMenu(gFFI, id);
+    final advancedDisplay = virtualMenu == null ? null : ListTile(
+      title: const Text('管理虚拟显示器'),
+      subtitle: const Text('添加会增加屏幕数量'),
+      onTap: () { close(); virtualMenu.onPressed?.call(); },
+    );
     Widget privacyModeWidget = Offstage();
-    if (privacyModeList.length > 1) {
+    if (windowsPrivacy) {
+      privacyModeWidget = ListTile(leading: const Icon(Icons.visibility_off_outlined),
+        title: const Text('隐私屏'), subtitle: const Text('纯黑或壁纸'), trailing: const Icon(Icons.chevron_right),
+        onTap: () { close(); openPrivacy(); });
+    } else if (privacyModeList.length > 1) {
       privacyModeWidget = ListTile(
         contentPadding: EdgeInsets.zero,
         visualDensity: VisualDensity.compact,
@@ -1472,30 +1659,29 @@ void showOptions(
         },
       ));
     }
-    final virtualDisplayMenu = getVirtualDisplayMenu(gFFI, id);
-    if (virtualDisplayMenu != null) {
-      popupDialogMenus.add(ListTile(
-        contentPadding: EdgeInsets.zero,
-        visualDensity: VisualDensity.compact,
-        title: virtualDisplayMenu.child,
-        onTap: () {
-          close();
-          virtualDisplayMenu.onPressed?.call();
-        },
-      ));
-    }
+    if (advancedDisplay != null || windowsPrivacy) popupDialogMenus.add(
+      ExpansionTile(title: const Text('高级选项'), children: [
+        if (advancedDisplay != null) advancedDisplay,
+        if (windowsPrivacy) StatefulBuilder(builder: (context, update) => SwitchListTile(
+          title: const Text('弹出隐私开关提示'),
+          value: bind.mainGetLocalOption(key: 'remote-privacy-success-popup') == 'Y',
+          onChanged: (v) { bind.mainSetLocalOption(key: 'remote-privacy-success-popup', value: v ? 'Y' : 'N'); update(() {}); })),
+        if (windowsPrivacy && lease.host == null && privacyModeList.isNotEmpty)
+          ListTile(title: const Text('系统隐私屏'), onTap: () => setPrivacyModeDialog(dialogManager, privacyModeList, privacyModeState)),
+      ]));
     if (popupDialogMenus.isNotEmpty) {
       popupDialogMenus.add(const Divider(color: MyTheme.border));
     }
 
     return CustomAlertDialog(
+      enableSoftKeyboard: false,
+      contentBoxConstraints: const BoxConstraints.tightFor(width: 500),
       content: Column(
           mainAxisSize: MainAxisSize.min,
-          children: displays +
+          children: [privacyModeWidget] + displays +
               radios +
               popupDialogMenus +
-              toggles +
-              [privacyModeWidget]),
+              toggles),
     );
   }, clickMaskDismiss: true, backDismiss: true).then((value) {
     _disableAndroidSoftKeyboard();

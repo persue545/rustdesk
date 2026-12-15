@@ -946,6 +946,10 @@ class ClientInfo extends StatelessWidget {
 
 void androidChannelInit() {
   gFFI.setMethodCallHandler((method, arguments) {
+    if (method == 'remote_wheel' || method == 'remote_wheel_horizontal') {
+      if (arguments is int) gFFI.inputModel.onAndroidRemoteWheel(arguments, horizontal: method == 'remote_wheel_horizontal');
+      return "";
+    }
     debugPrint("flutter got android msg,$method,$arguments");
     try {
       switch (method) {
