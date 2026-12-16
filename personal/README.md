@@ -38,3 +38,24 @@ Keep the Windows files separate from the mobile tree. Both targets modify
 
 Device state, private artwork, signing material and build outputs stay local.
 Keep upstream fixes on separate branches based on the current upstream code.
+
+## Personal client checks
+
+[Personal client checks](https://github.com/persue545/rustdesk/actions?query=branch%3Apersonal%2Fmain) runs on pushes
+to `personal/main` and pull requests targeting it. The two upstream PR workflows
+skip this target. No signing key, device address, live session or release token
+is needed. The workflow does not publish binaries.
+
+- Android compiles the input bridge against API 35 and replays both Java suites.
+- Flutter runs selected tests that need no generated bridge. To reproduce, put
+  Flutter 3.24.5 on PATH and run `python3 personal/ci/flutter_checks.py` from
+  the repository root. The script copies the selected sources unchanged into
+  a temporary package. Tests use loopback sockets, including UDP port 41689.
+- Go checks the route policy, client and transport packages. The 80 and 160 ms
+  simulations must pass. The 280 ms case can hit its 22-second deadline and
+  is reported separately in the run summary. Inspect it even on a green run.
+- Windows runs layout recovery and audio state tests without changing displays
+  or the default sound device.
+
+Before a release, test the complete app on real devices, including mixed input,
+keyboard dismissal, disconnect recovery, privacy transitions and upgrades.

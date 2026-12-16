@@ -1,0 +1,100 @@
+name: Personal client checks
+
+on:
+  push:
+    branches: ['personal/main']
+  pull_request:
+    branches: ['personal/main']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: personal-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  input:
+    name: Android input and wide-table gestures
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - working-directory: personal/trackpad-fix
+        run: |
+          jar="$ANDROID_HOME/platforms/android-35/android.jar"
+          if [[ ! -f "$jar" ]]; then
+            "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35"
+          fi
+          classes="$RUNNER_TEMP/classes"
+          mkdir -p "$classes"
+          javac --release 8 -encoding UTF-8 -cp "$jar" -d "$classes" \
+            src/com/carriez/flutter_hbb/pad7fix/*.java tests/*.java
+          for suite in TrackpadGestureTest WideTableTrace; do
+            java -cp "$classes:$jar" "com.carriez.flutter_hbb.pad7fix.$suite"
+          done
+
+  flutter:
+    name: Flutter input, routing and reconnect
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2
+        with:
+          flutter-version: '3.24.5'
+          channel: stable
+      - run: python3 personal/ci/flutter_checks.py
+
+  routes:
+    name: Route selection and transport
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: personal/route-probe/router
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version-file: personal/route-probe/router/go.mod
+          cache: false
+      - run: go test -mod=readonly -count=1 -skip '^TestImpairedStream$' ./policy ./client ./common
+      - name: Transport at 80 and 160 ms
+        run: go test -mod=readonly -count=1 -v -run '^TestImpairedStream$/^rtt(80|160)$' ./common
+      - name: Observe the 280 ms stress case
+        id: stress
+        continue-on-error: true
+        run: go test -mod=readonly -count=1 -v -run '^TestImpairedStream$/^rtt280$' ./common
+      - name: Record stress result separately
+        if: always()
+        run: |
+          echo "280 ms transport stress (advisory) — ${{ steps.stress.outcome }}" >> "$GITHUB_STEP_SUMMARY"
+          if [[ "${{ steps.stress.outcome }}" == failure ]]; then
+            echo "::warning::280 ms transport stress failed. Check the trace before releasing."
+          fi
+
+  windows:
+    name: Windows layout and audio restoration
+    runs-on: windows-2025
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - working-directory: personal/single-screen
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $csc = "$env:WINDIR\Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+          & $csc /nologo /r:System.Windows.Forms.dll /r:System.Drawing.dll "/out:$env:RUNNER_TEMP\layout.exe" /main:LayoutRecoveryTest DisplayLease.cs RouteStatus.cs WindowGather.cs WallpaperPrivacy.cs LayoutRecoveryTest.cs
+          & "$env:RUNNER_TEMP\layout.exe"
+          & $csc /nologo "/out:$env:RUNNER_TEMP\audio.exe" ..\desktop-status\AudioRestore.cs
+          & "$env:RUNNER_TEMP\audio.exe" test

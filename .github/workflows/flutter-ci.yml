@@ -3,6 +3,7 @@ name: Full Flutter CI
 on:
   workflow_dispatch:
   pull_request:
+    branches-ignore: ['personal/main']
     paths-ignore:
     - "docs/**"
     - "README.md"
